@@ -117,6 +117,9 @@ pub struct Session {
 /// (mode 0600).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TaState {
+    /// Per-request certificate mode, resolved from policy and never stored in the ledger.
+    #[serde(skip)]
+    pub(crate) ask_certs_keybox: Option<PathBuf>,
     /// Last effective CPU-ID for each caller; changes invalidate that caller's keys.
     #[serde(default)]
     pub cpu_overrides: BTreeMap<u32, String>,
@@ -150,6 +153,7 @@ impl TaState {
         let mut id = [0u8; 12];
         rng.fill_bytes(&mut id);
         Some(Self {
+            ask_certs_keybox: None,
             cpu_overrides: BTreeMap::new(),
             cpu_id: format!("00000000{}", hex::encode(id)),
             attk: KeyPair::generate()?,
@@ -280,7 +284,16 @@ impl TaState {
             return (SOTER_ERR_TA_UNAVAILABLE, Vec::new());
         };
         let counter = self.next_counter(uid);
-        let json = blob::key_json(&pair.public_pem, &self.cpu_id, counter, uid);
+        let json = if let Some(path) = self.ask_certs_keybox.as_deref() {
+            let Some(json) =
+                crate::ask_certs::key_json(path, &pair.public_pem, &self.cpu_id, counter, uid)
+            else {
+                return (SOTER_ERR_TA_UNAVAILABLE, Vec::new());
+            };
+            json
+        } else {
+            blob::key_json(&pair.public_pem, &self.cpu_id, counter, uid)
+        };
         let Some(signature) = blob::sign(&device_key, &json) else {
             return (SOTER_ERR_TA_UNAVAILABLE, Vec::new());
         };

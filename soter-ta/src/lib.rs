@@ -1,4 +1,5 @@
 //! Process-scoped local SOTER identities and native HAL compatibility.
+mod ask_certs;
 pub mod blob;
 pub mod bridge;
 pub mod dispatch;

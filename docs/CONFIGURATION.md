@@ -1586,6 +1586,25 @@ This completes only the local software signature chain. It does not mean that
 online payment servers which strictly validate factory ATTKs, such as WeChat
 fingerprint payment, will accept authentication.
 
+The experimental ask_certs option defaults to false. When enabled, exportAsk
+returns a JSON certs array containing a leaf for the current UID's RSA-2048
+ASK followed by the local Keybox certificate chain. The issuer is loaded
+read-only from /data/misc/keystore/omk/keybox.xml: a usable RSA entry is
+preferred, with ECDSA used when no usable RSA entry exists. The private key
+must match the first certificate, and the chain must be nonempty. Missing,
+unreadable or invalid Keybox material makes exportAsk return -20
+(SOTER_ERR_TA_UNAVAILABLE), without a plain-key export fallback.
+
+The leaf contains the Android Key Attestation v3 extension with TEE security
+levels and a compact cpu_id, numeric uid and counter challenge. Boot key/hash
+values are fixed experimental bytes, not measurements from secure hardware.
+The challenge is shorter than 128 bytes, and the following DER bytes exclude
+JSON braces for CertUtil compatibility. PEM certificates use 64-character
+body lines and a final newline. ASK exports retain the ATTK RSA-PSS/SHA-256
+signature with a 20-byte salt. AuthKey export and finishSign signatures are
+unchanged. This mode does not establish hardware-backed keys or server
+acceptance; ask_certs and forge_bio are independent switches.
+
 The native root supervisor injects only the exact ARM64
 com.tencent.soter.soterserver process and intercepts supported vendor HAL
 requests during the selected app's Binder call. This requires a working
@@ -1598,10 +1617,11 @@ thread-local and restored after each operation; SELinux stays enforcing.
 All new SOTER data is root-owned under
 /data/misc/keystore/omk/data/soter/ with directory mode 0700 and file mode
 0600. /data/misc/keystore/omk/data/soter/identities.json stores public identity
-metadata, app policy and forge_bio. Each
+metadata, app policy, forge_bio and ask_certs. Each
 opaque identity ID names a private JSON ledger. Adding an identity is explicit;
-opening the dialog creates no files. No remote relay, imported factory private
-keys or application-preference clearing is part of this feature.
+opening the dialog creates no files. Certificate export reads the existing
+Keybox without copying its private key into the SOTER ledger. No remote relay
+or application-preference clearing is part of this feature.
 
 The package picker's menu offers bulk identity assignment. It snapshots all
 checked installed package/user entries, including system apps, independently
@@ -1621,12 +1641,14 @@ private ledger is unlinked; an unlink failure is reported and can be retried.
 
 Root helper commands are --webui-get-soter-local and
 --webui-set-soter-local-base64. The latter accepts a bounded Base64 JSON
-change: enabled, forge_bio, add, remove (identity ID), app, or apps (identity ID
-and target array, preserving existing assignments). To manage software signing,
+change: enabled, forge_bio, ask_certs, add, remove (identity ID), app, or apps
+(identity ID and target array, preserving existing assignments). To manage software signing,
 pass {"action":"forge_bio","enabled":true} or the corresponding false value
-as Base64 JSON to --webui-set-soter-local-base64. Encoded management commands are
-bounded to 120 KiB. Master state, forge_bio, identity creation and app saves
-are independent changes serialized with the private directory lock.
+as Base64 JSON to --webui-set-soter-local-base64. To manage certificate export,
+pass {"action":"ask_certs","enabled":true} or the corresponding false value
+through the same command. Encoded management commands are
+bounded to 120 KiB. Master state, forge_bio, ask_certs, identity creation and
+app saves are independent changes serialized with the private directory lock.
 
 ## Local RKP Keybox issuance
 

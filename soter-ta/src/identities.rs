@@ -47,6 +47,8 @@ pub struct Config {
     pub enabled: bool,
     #[serde(default)]
     pub forge_bio: bool,
+    #[serde(default)]
+    pub ask_certs: bool,
     pub identities: Vec<Identity>,
     pub apps: BTreeMap<String, App>,
 }
@@ -57,6 +59,7 @@ impl Default for Config {
             version: 1,
             enabled: false,
             forge_bio: false,
+            ask_certs: false,
             identities: Vec::new(),
             apps: BTreeMap::new(),
         }
@@ -70,6 +73,8 @@ pub enum Change {
     Enabled { enabled: bool },
     #[serde(rename = "forge_bio")]
     ForgeBio { enabled: bool },
+    #[serde(rename = "ask_certs")]
+    AskCerts { enabled: bool },
     #[serde(rename = "add")]
     Add { name: String },
     #[serde(rename = "remove")]
@@ -281,6 +286,7 @@ fn change_at(root: &Path, change: Change) -> Result<Config, String> {
     match change {
         Change::Enabled { enabled } => config.enabled = enabled,
         Change::ForgeBio { enabled } => config.forge_bio = enabled,
+        Change::AskCerts { enabled } => config.ask_certs = enabled,
         Change::Add { name } => {
             if config.identities.len() >= 32
                 || name.trim().is_empty()
@@ -419,6 +425,7 @@ fn answer_service_at(
     if !app.cpu_id.is_empty() {
         state.cpu_id.clone_from(&app.cpu_id);
     }
+    state.ask_certs_keybox = config.ask_certs.then(|| PathBuf::from(crate::ask_certs::KEYBOX_PATH));
     let reply = crate::service::reply(&mut state, uid, tx, request)
         .transpose()
         .map_err(|()| "Malformed local SOTER service request".to_string())?;
@@ -494,6 +501,7 @@ fn answer_at(
     } else {
         crate::platform::Platform::default()
     };
+    state.ask_certs_keybox = config.ask_certs.then(|| PathBuf::from(crate::ask_certs::KEYBOX_PATH));
     let response = dispatch::handle_request(&mut state, tx, request, platform)
         .ok_or("Unsupported local SOTER request")?;
     state.cpu_id = cpu;
@@ -511,6 +519,7 @@ mod tests {
         let config = config_at(root.path()).unwrap();
         assert!(!config.enabled);
         assert!(!config.forge_bio);
+        assert!(!config.ask_certs);
         assert!(config.identities.is_empty());
         assert!(config.apps.is_empty());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -535,6 +544,29 @@ mod tests {
             assert_eq!(config.forge_bio, enabled);
             assert!(!config.enabled);
             assert_eq!(config_at(root.path()).unwrap().forge_bio, enabled);
+        }
+    }
+
+    #[test]
+    fn old_identity_config_defaults_ask_certs_off_and_changes_persist() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        write(
+            &root.path().join("identities.json"),
+            br#"{"version":1,"enabled":false,"forge_bio":true,"identities":[],"apps":{}}"#,
+        )
+        .unwrap();
+        assert!(!config_at(root.path()).unwrap().ask_certs);
+        for enabled in [true, false] {
+            let change = serde_json::from_value(serde_json::json!({
+                "action": "ask_certs", "enabled": enabled,
+            }))
+            .unwrap();
+            let config = change_at(root.path(), change).unwrap();
+            assert_eq!(config.ask_certs, enabled);
+            assert_eq!(config_at(root.path()).unwrap().ask_certs, enabled);
+            assert!(config.forge_bio);
+            assert!(!config.enabled);
         }
     }
 
