@@ -1576,9 +1576,15 @@ The master switch defaults off. Turning it off retains local identities and app
 assignments, while newly observed requests use the original SOTER path.
 Configuration errors do not select another identity. Local keys are software
 keys, and CPU-ID is a SOTER protocol field, not a physical CPU modification.
-Factory ATTK provisioning operations remain native. The current local broker
-does not supply verifiable biometric evidence, so finishSign returns -26. This
-identity implementation cannot currently complete fingerprint-payment signing.
+Factory ATTK provisioning operations remain native. The forge_bio option defaults
+to false: the local broker supplies no biometric evidence and finishSign returns
+-26. Explicitly enabling forge_bio lets initSign and finishSign complete local
+software signing without secure-world biometric evidence. Synthetic marks use
+the current boot ID and a ledger-backed monotonic 32-bit counter; signing fails
+closed if the boot ID or boot clock is unavailable, or the counter is exhausted.
+This completes only the local software signature chain. It does not mean that
+online payment servers which strictly validate factory ATTKs, such as WeChat
+fingerprint payment, will accept authentication.
 
 The native root supervisor injects only the exact ARM64
 com.tencent.soter.soterserver process and intercepts supported vendor HAL
@@ -1591,7 +1597,8 @@ thread-local and restored after each operation; SELinux stays enforcing.
 
 All new SOTER data is root-owned under
 /data/misc/keystore/omk/data/soter/ with directory mode 0700 and file mode
-0600. identities.json stores public identity metadata and app policy. Each
+0600. /data/misc/keystore/omk/data/soter/identities.json stores public identity
+metadata, app policy and forge_bio. Each
 opaque identity ID names a private JSON ledger. Adding an identity is explicit;
 opening the dialog creates no files. No remote relay, imported factory private
 keys or application-preference clearing is part of this feature.
@@ -1614,9 +1621,11 @@ private ledger is unlinked; an unlink failure is reported and can be retried.
 
 Root helper commands are --webui-get-soter-local and
 --webui-set-soter-local-base64. The latter accepts a bounded Base64 JSON
-change: enabled, add, remove (identity ID), app, or apps (identity ID and target
-array, preserving existing assignments). Encoded management commands are
-bounded to 120 KiB. Master state, identity creation and app saves
+change: enabled, forge_bio, add, remove (identity ID), app, or apps (identity ID
+and target array, preserving existing assignments). To manage software signing,
+pass {"action":"forge_bio","enabled":true} or the corresponding false value
+as Base64 JSON to --webui-set-soter-local-base64. Encoded management commands are
+bounded to 120 KiB. Master state, forge_bio, identity creation and app saves
 are independent changes serialized with the private directory lock.
 
 ## Local RKP Keybox issuance

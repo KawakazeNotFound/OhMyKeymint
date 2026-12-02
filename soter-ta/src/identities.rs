@@ -45,13 +45,21 @@ pub struct App {
 pub struct Config {
     pub version: u32,
     pub enabled: bool,
+    #[serde(default)]
+    pub forge_bio: bool,
     pub identities: Vec<Identity>,
     pub apps: BTreeMap<String, App>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { version: 1, enabled: false, identities: Vec::new(), apps: BTreeMap::new() }
+        Self {
+            version: 1,
+            enabled: false,
+            forge_bio: false,
+            identities: Vec::new(),
+            apps: BTreeMap::new(),
+        }
     }
 }
 
@@ -60,6 +68,8 @@ impl Default for Config {
 pub enum Change {
     #[serde(rename = "enabled")]
     Enabled { enabled: bool },
+    #[serde(rename = "forge_bio")]
+    ForgeBio { enabled: bool },
     #[serde(rename = "add")]
     Add { name: String },
     #[serde(rename = "remove")]
@@ -270,6 +280,7 @@ fn change_at(root: &Path, change: Change) -> Result<Config, String> {
     let mut removed = None;
     match change {
         Change::Enabled { enabled } => config.enabled = enabled,
+        Change::ForgeBio { enabled } => config.forge_bio = enabled,
         Change::Add { name } => {
             if config.identities.len() >= 32
                 || name.trim().is_empty()
@@ -478,7 +489,11 @@ fn answer_at(
     if !app.cpu_id.is_empty() {
         state.cpu_id.clone_from(&app.cpu_id);
     }
-    let platform = crate::platform::forge().unwrap_or_default();
+    let platform = if config.forge_bio && dispatch::consults_platform(tx) {
+        crate::platform::forge(&state).unwrap_or_default()
+    } else {
+        crate::platform::Platform::default()
+    };
     let response = dispatch::handle_request(&mut state, tx, request, platform)
         .ok_or("Unsupported local SOTER request")?;
     state.cpu_id = cpu;
@@ -495,9 +510,131 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config_at(root.path()).unwrap();
         assert!(!config.enabled);
+        assert!(!config.forge_bio);
         assert!(config.identities.is_empty());
         assert!(config.apps.is_empty());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn old_identity_config_defaults_forge_bio_off_and_changes_persist() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        write(
+            &root.path().join("identities.json"),
+            br#"{"version":1,"enabled":false,"identities":[],"apps":{}}"#,
+        )
+        .unwrap();
+        assert!(!config_at(root.path()).unwrap().forge_bio);
+        for enabled in [true, false] {
+            let change = serde_json::from_value(serde_json::json!({
+                "action": "forge_bio", "enabled": enabled,
+            }))
+            .unwrap();
+            let config = change_at(root.path(), change).unwrap();
+            assert_eq!(config.forge_bio, enabled);
+            assert!(!config.enabled);
+            assert_eq!(config_at(root.path()).unwrap().forge_bio, enabled);
+        }
+    }
+
+    fn signing_identity() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = change_at(root.path(), Change::Add { name: "Local".into() }).unwrap();
+        let id = config.identities[0].id.clone();
+        change_at(
+            root.path(),
+            Change::App {
+                target: "com.example.app@0".into(),
+                identity: Some(id.clone()),
+                cpu_id: String::new(),
+            },
+        )
+        .unwrap();
+        change_at(root.path(), Change::Enabled { enabled: true }).unwrap();
+        for (tx, request) in [
+            (dispatch::TX_GENERATE_ASK, Request::Uid(10123)),
+            (dispatch::TX_GENERATE_AUTH, Request::UidKey { uid: 10123, kname: "auth".into() }),
+        ] {
+            assert_eq!(signing_answer(root.path(), tx, request), Outcome::Code(0));
+        }
+        let path = root.path().join(format!("{id}.json"));
+        (root, path)
+    }
+
+    fn signing_answer(root: &Path, tx: u32, request: Request) -> Outcome {
+        answer_at(root, 10123, tx, request, "com.example.app 10123").unwrap()
+    }
+
+    fn open_signing_session(root: &Path) -> u64 {
+        let response = signing_answer(
+            root,
+            dispatch::TX_INIT_SIGN,
+            Request::InitSign { uid: 10123, kname: "auth".into(), challenge: "challenge".into() },
+        );
+        let Outcome::Init { code: 0, session } = response else { panic!("initSign: {response:?}") };
+        session
+    }
+
+    #[test]
+    fn default_forge_bio_off_returns_no_fingerprint() {
+        let (root, path) = signing_identity();
+        let session = open_signing_session(root.path());
+        assert_eq!(
+            signing_answer(root.path(), dispatch::TX_FINISH_SIGN, Request::Session(session)),
+            Outcome::Buffer { code: -26, data: Vec::new(), field: 0 }
+        );
+        let state = TaState::from_json(&read(&path).unwrap().unwrap()).unwrap();
+        assert_eq!(state.bio_watermark, 0);
+        assert!(state.sessions.contains_key(&session));
+    }
+
+    #[test]
+    fn enabled_forge_bio_signs_and_advances_persisted_watermark_after_reload() {
+        let (root, path) = signing_identity();
+        change_at(root.path(), Change::ForgeBio { enabled: true }).unwrap();
+        let mut previous = 0;
+        for _ in 0..2 {
+            // Every answer loads a fresh ledger under the directory lock.
+            let session = open_signing_session(root.path());
+            let state = TaState::from_json(&read(&path).unwrap().unwrap()).unwrap();
+            let baseline = state.sessions[&session].bio_mark.unwrap();
+            assert!(baseline > previous);
+            let response =
+                signing_answer(root.path(), dispatch::TX_FINISH_SIGN, Request::Session(session));
+            let Outcome::Buffer { code: 0, data, field } = response else {
+                panic!("finishSign: {response:?}")
+            };
+            assert_eq!(field as usize, data.len());
+            let (json, signature) = crate::blob::parse(&data).unwrap();
+            let key = &state.uids[&10123].auth["auth"];
+            let public = crate::blob::public_key_from_pem(&key.public_pem).unwrap();
+            assert!(crate::blob::verify(&public, json, signature));
+            let state = TaState::from_json(&read(&path).unwrap().unwrap()).unwrap();
+            assert!(!state.sessions.contains_key(&session));
+            assert!(state.bio_watermark > baseline);
+            previous = state.bio_watermark;
+        }
+    }
+
+    #[test]
+    fn concurrent_local_sessions_receive_distinct_increasing_marks() {
+        let (root, path) = signing_identity();
+        change_at(root.path(), Change::ForgeBio { enabled: true }).unwrap();
+        let sessions = std::thread::scope(|scope| {
+            let workers: Vec<_> =
+                (0..4).map(|_| scope.spawn(|| open_signing_session(root.path()))).collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        let state = TaState::from_json(&read(&path).unwrap().unwrap()).unwrap();
+        let mut marks: Vec<_> =
+            sessions.iter().map(|session| state.sessions[session].bio_mark.unwrap()).collect();
+        marks.sort_unstable();
+        for pair in marks.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1);
+        }
+        assert_eq!(state.sessions.len(), sessions.len());
     }
 
     #[test]

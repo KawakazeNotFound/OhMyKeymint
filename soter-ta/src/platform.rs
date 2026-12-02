@@ -14,6 +14,8 @@
 
 use std::sync::Mutex;
 
+use crate::state::TaState;
+
 /// Bits of a mark that carry the per-boot tag.
 pub const BOOT_TAG_SHIFT: u32 = 32;
 
@@ -78,39 +80,26 @@ pub fn same_boot(left: u64, right: u64) -> bool {
     left >> BOOT_TAG_SHIFT == right >> BOOT_TAG_SHIFT
 }
 
-/// Opt-in flag: its presence enables synthesised biometric evidence.
-pub const FORGE_FLAG: &str = "/data/adb/omk/soter_forge_bio";
-
-/// Last mark handed out by [`forge`]; strictly increasing inside one boot.
-static FORGE_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Synthesised platform facts for a device whose secure-world biometric
-/// evidence cannot be observed from user space.
+/// Synthesised platform facts for explicitly enabled local software signing.
 ///
-/// Returns `None` unless [`FORGE_FLAG`] exists, so a default install keeps the
-/// stock refusal (`-26`). When enabled the mark advances once per call and
-/// carries the kernel boot id, which is what `TaState::biometric_ok` asks for:
-/// same boot, inside the window, monotonic, and spent at most once.
-pub fn forge() -> Option<Platform> {
-    if !std::path::Path::new(FORGE_FLAG).exists() {
-        return None;
-    }
-    let boot_ms = boot_clock_ms()?;
-    let tag = u64::from(boot_tag());
-    let mark = next_mark(boot_ms);
-    Some(Platform {
-        boot_ms: Some(boot_ms),
-        bio_mark: Some((tag << BOOT_TAG_SHIFT) | (mark & 0xFFFF_FFFF)),
-    })
+/// The caller must hold the private directory's exclusive lock from loading
+/// this ledger through persisting the transaction. Marks advance beyond both
+/// spent evidence and open sessions in this boot, independently of uptime.
+pub fn forge(state: &TaState) -> Option<Platform> {
+    forge_at(state, boot_clock_ms(), boot_tag())
 }
 
-fn next_mark(boot_ms: u64) -> u64 {
-    use std::sync::atomic::Ordering;
-
-    let previous = FORGE_MARK.fetch_max(boot_ms + 1, Ordering::Relaxed);
-    let next = previous.max(boot_ms) + 1;
-    FORGE_MARK.store(next, Ordering::Relaxed);
-    next
+fn forge_at(state: &TaState, boot_ms: Option<u64>, tag: Option<u32>) -> Option<Platform> {
+    let boot_ms = boot_ms?;
+    let tag = u64::from(tag?) << BOOT_TAG_SHIFT;
+    let previous = std::iter::once(state.bio_watermark)
+        .chain(state.sessions.values().filter_map(|session| session.bio_mark))
+        .filter(|mark| same_boot(*mark, tag))
+        .map(|mark| mark as u32)
+        .max()
+        .unwrap_or(0);
+    let next = previous.checked_add(1)?;
+    Some(Platform { boot_ms: Some(boot_ms), bio_mark: Some(tag | u64::from(next)) })
 }
 
 fn boot_clock_ms() -> Option<u64> {
@@ -122,13 +111,22 @@ fn boot_clock_ms() -> Option<u64> {
 }
 
 /// FNV-1a over the kernel boot id: stable for one boot, different across boots.
-fn boot_tag() -> u32 {
+fn boot_tag() -> Option<u32> {
+    boot_tag_at(std::path::Path::new("/proc/sys/kernel/random/boot_id"))
+}
+
+fn boot_tag_at(path: &std::path::Path) -> Option<u32> {
+    let id = std::fs::read_to_string(path).ok()?;
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
     let mut hash: u32 = 0x811c_9dc5;
-    for byte in std::fs::read("/proc/sys/kernel/random/boot_id").unwrap_or_default() {
+    for byte in id.bytes() {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    hash & 0x7FFF_FFFF
+    Some(hash & 0x7FFF_FFFF)
 }
 
 #[cfg(test)]
@@ -153,5 +151,77 @@ mod tests {
         ] {
             assert!(hooks.current().is_none());
         }
+    }
+
+    #[test]
+    fn forged_marks_advance_from_same_boot_ledger_and_sessions_not_uptime() {
+        let mut state = TaState::generate_local().unwrap();
+        let tag = 42_u64 << BOOT_TAG_SHIFT;
+        state.bio_watermark = tag | 5;
+        for (id, mark) in [(1, Some(tag | 9)), (2, Some((43 << BOOT_TAG_SHIFT) | 99)), (3, None)] {
+            state.sessions.insert(
+                id,
+                crate::state::Session {
+                    uid: 10123,
+                    kname: "auth".into(),
+                    challenge: "challenge".into(),
+                    opened_ms: Some(0),
+                    bio_mark: mark,
+                },
+            );
+        }
+        for uptime in [0, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX] {
+            assert_eq!(forge_at(&state, Some(uptime), Some(42)).unwrap().bio_mark, Some(tag | 10));
+        }
+        state.bio_watermark = tag | 20;
+        let reloaded = TaState::from_json(&state.to_json()).unwrap();
+        assert_eq!(forge_at(&reloaded, Some(1), Some(42)).unwrap().bio_mark, Some(tag | 21));
+        assert_eq!(
+            forge_at(&reloaded, Some(1), Some(44)).unwrap().bio_mark,
+            Some((44 << BOOT_TAG_SHIFT) | 1)
+        );
+    }
+
+    #[test]
+    fn forged_counter_exhaustion_fails_closed_for_watermark_and_sessions() {
+        let mut state = TaState::generate_local().unwrap();
+        let tag = 42_u64 << BOOT_TAG_SHIFT;
+        let last = tag | u64::from(u32::MAX);
+        state.bio_watermark = last - 1;
+        assert_eq!(forge_at(&state, Some(1), Some(42)).unwrap().bio_mark, Some(last));
+        state.bio_watermark = last;
+        assert_eq!(forge_at(&state, Some(1), Some(42)), None);
+        state.bio_watermark = 0;
+        state.sessions.insert(
+            1,
+            crate::state::Session {
+                uid: 10123,
+                kname: "auth".into(),
+                challenge: "challenge".into(),
+                opened_ms: Some(0),
+                bio_mark: Some(last),
+            },
+        );
+        assert_eq!(forge_at(&state, Some(1), Some(42)), None);
+    }
+
+    #[test]
+    fn missing_boot_id_empty_boot_id_and_failed_clock_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("boot_id");
+        let state = TaState::generate_local().unwrap();
+        assert_eq!(boot_tag_at(&path), None);
+        assert_eq!(forge_at(&state, Some(1), boot_tag_at(&path)), None);
+        for id in ["", " \n\t\r"] {
+            std::fs::write(&path, id).unwrap();
+            assert_eq!(boot_tag_at(&path), None);
+            assert_eq!(forge_at(&state, Some(1), boot_tag_at(&path)), None);
+        }
+        std::fs::write(&path, "boot-id").unwrap();
+        let tag = boot_tag_at(&path).unwrap();
+        std::fs::write(&path, " \tboot-id\n").unwrap();
+        assert_eq!(boot_tag_at(&path), Some(tag));
+        assert!(tag <= i32::MAX as u32);
+        assert_eq!(forge_at(&state, None, Some(tag)), None);
     }
 }

@@ -24,6 +24,26 @@ function computedValue(name, globals) {
   }, true)
 }
 
+test('local SOTER parser accepts forge_bio and existing configurations', () => {
+  const cliSource = readFileSync(new URL('../src/cli.ts', import.meta.url), 'utf8')
+  const cliAst = ts.createSourceFile('cli.ts', cliSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const method = cliAst.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'Cli')
+    .members.find(node => node.name?.getText(cliAst) === '#parseSoterLocal')
+  const helpers = cliAst.statements.filter(node => ts.isFunctionDeclaration(node)
+    && ['parseCanonicalJson', 'isRecord'].includes(node.name?.text))
+    .map(node => node.getText(cliAst)).join('\n')
+  const parser = compile(`${helpers}\nclass Parser {
+    ${method.getText(cliAst)}
+    parse(output: string) { return this.#parseSoterLocal(output) }
+  }\nnew Parser()`, {})
+  const base = { version: 1, enabled: false, identities: [], apps: {} }
+  for (const state of [base, { ...base, forge_bio: false }, { ...base, forge_bio: true }]) {
+    assert.equal(JSON.stringify(parser.parse(JSON.stringify(state))), JSON.stringify(state))
+  }
+  assert.throws(() => parser.parse(JSON.stringify({ ...base, forge_bio: 'true' })),
+    /Invalid local SOTER identity response/)
+})
+
 test('bulk confirmation only counts targets without existing assignments', () => {
   const state = { value: { apps: { 'com.existing@0': { identity: 'other', cpu_id: 'override' } } } }
   const pending = computedValue('batchPending', {
