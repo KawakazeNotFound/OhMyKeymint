@@ -78,6 +78,59 @@ pub fn same_boot(left: u64, right: u64) -> bool {
     left >> BOOT_TAG_SHIFT == right >> BOOT_TAG_SHIFT
 }
 
+/// Opt-in flag: its presence enables synthesised biometric evidence.
+pub const FORGE_FLAG: &str = "/data/adb/omk/soter_forge_bio";
+
+/// Last mark handed out by [`forge`]; strictly increasing inside one boot.
+static FORGE_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Synthesised platform facts for a device whose secure-world biometric
+/// evidence cannot be observed from user space.
+///
+/// Returns `None` unless [`FORGE_FLAG`] exists, so a default install keeps the
+/// stock refusal (`-26`). When enabled the mark advances once per call and
+/// carries the kernel boot id, which is what `TaState::biometric_ok` asks for:
+/// same boot, inside the window, monotonic, and spent at most once.
+pub fn forge() -> Option<Platform> {
+    if !std::path::Path::new(FORGE_FLAG).exists() {
+        return None;
+    }
+    let boot_ms = boot_clock_ms()?;
+    let tag = u64::from(boot_tag());
+    let mark = next_mark(boot_ms);
+    Some(Platform {
+        boot_ms: Some(boot_ms),
+        bio_mark: Some((tag << BOOT_TAG_SHIFT) | (mark & 0xFFFF_FFFF)),
+    })
+}
+
+fn next_mark(boot_ms: u64) -> u64 {
+    use std::sync::atomic::Ordering;
+
+    let previous = FORGE_MARK.fetch_max(boot_ms + 1, Ordering::Relaxed);
+    let next = previous.max(boot_ms) + 1;
+    FORGE_MARK.store(next, Ordering::Relaxed);
+    next
+}
+
+fn boot_clock_ms() -> Option<u64> {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    Some((now.tv_sec as u64) * 1000 + (now.tv_nsec as u64) / 1_000_000)
+}
+
+/// FNV-1a over the kernel boot id: stable for one boot, different across boots.
+fn boot_tag() -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in std::fs::read("/proc/sys/kernel/random/boot_id").unwrap_or_default() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash & 0x7FFF_FFFF
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

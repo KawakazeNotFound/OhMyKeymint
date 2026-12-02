@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     dispatch::{self, Outcome, Request},
-    platform::Platform,
     state::TaState,
 };
 
@@ -479,7 +478,8 @@ fn answer_at(
     if !app.cpu_id.is_empty() {
         state.cpu_id.clone_from(&app.cpu_id);
     }
-    let response = dispatch::handle_request(&mut state, tx, request, Platform::default())
+    let platform = crate::platform::forge().unwrap_or_default();
+    let response = dispatch::handle_request(&mut state, tx, request, platform)
         .ok_or("Unsupported local SOTER request")?;
     state.cpu_id = cpu;
     write(&path, &state.to_json())?;
