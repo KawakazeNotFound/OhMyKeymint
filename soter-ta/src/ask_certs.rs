@@ -37,6 +37,15 @@ fn elements<'a>(mut xml: &'a str, name: &str) -> Option<Vec<(&'a str, &'a str)>>
     Some(result)
 }
 
+fn normalize_pem(pem: &str) -> String {
+    pem.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 fn attribute<'a>(mut attributes: &'a str, name: &str) -> Option<&'a str> {
     while !attributes.trim().is_empty() {
         let (key, rest) = attributes.trim_start().split_once('=')?;
@@ -55,6 +64,7 @@ impl Issuer {
     fn from_entry(body: &str, algorithm: Id) -> Option<Self> {
         let keys = elements(body, "PrivateKey")?;
         let [(_, pem)] = keys.as_slice() else { return None };
+        let pem = normalize_pem(pem);
         let key = PKey::private_key_from_pem(pem.as_bytes()).ok()?;
         if key.id() != algorithm {
             return None;
@@ -63,7 +73,10 @@ impl Issuer {
         let [(_, chain)] = chains.as_slice() else { return None };
         let chain: Vec<_> = elements(chain, "Certificate")?
             .into_iter()
-            .map(|(_, pem)| X509::from_pem(pem.as_bytes()).ok())
+            .map(|(_, pem)| {
+                let pem = normalize_pem(pem);
+                X509::from_pem(pem.as_bytes()).ok()
+            })
             .collect::<Option<_>>()?;
         let public = chain.first()?.public_key().ok()?;
         if !key.public_eq(&public) {
@@ -454,6 +467,43 @@ mod tests {
         assert!(Issuer::from_xml(&wrap(&rsa.replace("</Key>", ""))).is_none());
         assert!(Issuer::from_xml(&wrap(&rsa).replace("</AndroidAttestation>", "")).is_none());
         assert!(Issuer::from_xml(&wrap(&rsa).replace("</Keybox>", "")).is_none());
+    }
+
+    fn indented_pem(pem: &str) -> String {
+        pem.lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let indent = if index % 2 == 0 { " \t" } else { "\t  " };
+                format!("{indent}{line}")
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n\r\n")
+    }
+
+    #[test]
+    fn accepts_indented_private_key_and_certificate_pem() {
+        let (xml, key, cert) = fixture(Id::RSA, false);
+        let key_pem = String::from_utf8(key.rsa().unwrap().private_key_to_pem().unwrap()).unwrap();
+        let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+
+        let indented_key = xml.replace(&key_pem, &indented_pem(&key_pem));
+        assert!(Issuer::from_xml(&wrap(&indented_key)).is_some());
+
+        let indented_cert = xml.replace(&cert_pem, &indented_pem(&cert_pem));
+        assert!(Issuer::from_xml(&wrap(&indented_cert)).is_some());
+    }
+
+    #[test]
+    fn rejects_malformed_or_damaged_private_key_and_certificate_pem() {
+        let (xml, key, cert) = fixture(Id::RSA, false);
+        let key_pem = String::from_utf8(key.rsa().unwrap().private_key_to_pem().unwrap()).unwrap();
+        let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+
+        let damaged_key = key_pem.replace("-----BEGIN", "-----BROKEN");
+        assert!(Issuer::from_xml(&wrap(&xml.replace(&key_pem, &damaged_key))).is_none());
+
+        let damaged_cert = cert_pem.replace("-----BEGIN", "-----BROKEN");
+        assert!(Issuer::from_xml(&wrap(&xml.replace(&cert_pem, &damaged_cert))).is_none());
     }
 
     #[test]
