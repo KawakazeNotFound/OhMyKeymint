@@ -25,6 +25,17 @@ fn route_for_service_request(
     }
 }
 
+fn service_key_descriptor(request: &ParsedServiceRequest) -> Option<&KeyDescriptor> {
+    match request {
+        ParsedServiceRequest::GetKeyEntry { key }
+        | ParsedServiceRequest::UpdateSubcomponent { key, .. }
+        | ParsedServiceRequest::DeleteKey { key }
+        | ParsedServiceRequest::Grant { key, .. }
+        | ParsedServiceRequest::Ungrant { key, .. } => Some(key),
+        _ => None,
+    }
+}
+
 /// A `GRANT` descriptor names a key through an authorization that exists only in the backend
 /// that accepted the `Grant` call. `Grant` from system_server stays on System because the
 /// core-caller filter rejects uid 1000, while a scooped app that grants its own key records the
@@ -34,14 +45,7 @@ fn grant_descriptor_route(
     request: &ParsedServiceRequest,
     probe: impl FnOnce(&KeyDescriptor) -> anyhow::Result<bool>,
 ) -> Option<RouteTarget> {
-    let key = match request {
-        ParsedServiceRequest::GetKeyEntry { key }
-        | ParsedServiceRequest::UpdateSubcomponent { key, .. }
-        | ParsedServiceRequest::DeleteKey { key }
-        | ParsedServiceRequest::Grant { key, .. }
-        | ParsedServiceRequest::Ungrant { key, .. } => key,
-        _ => return None,
-    };
+    let key = service_key_descriptor(request)?;
     if key.domain != Domain::GRANT {
         return None;
     }
@@ -426,40 +430,69 @@ unsafe fn handle_keystore_transaction(
 
         // Only a caller the filter already allowed can reach OMK, and only then does the owning
         // backend of a grant descriptor matter.
-        let route = match route {
+        let mut route = match route {
             RouteTarget::Omk => {
                 route_grant_descriptor(&request, &caller).unwrap_or(RouteTarget::Omk)
             }
             RouteTarget::System => RouteTarget::System,
         };
 
-        let mut precomputed_service_reply = if route == RouteTarget::Omk
+        // A keystore alias belongs to the backend that created the key. OMK answers
+        // only the aliases in its own database, so an alias it never created keeps
+        // the System call: blocking that call and answering KEY_NOT_FOUND instead
+        // would replace a working System key with an error the caller cannot use.
+        let mut precomputed_service_reply = None;
+        if route == RouteTarget::Omk
             && matches!(
                 method,
                 ServiceMethod::UpdateSubcomponent
                     | ServiceMethod::Grant
                     | ServiceMethod::Ungrant
                     | ServiceMethod::DeleteKey
-            ) {
-            block_system_request(tr);
-            Some(precompute_omk_service_mutator_reply(&request, &caller))
+            )
+        {
+            let reply = precompute_omk_service_mutator_reply(&request, &caller);
+            let system_alias = match &reply {
+                PrecomputedServiceReply::Error(status) => service_key_descriptor(&request)
+                    .is_some_and(|key| is_unowned_alias_status(key, status)),
+                _ => false,
+            };
+            if system_alias {
+                debug!(
+                    "event=route method={:?} uid={} pid={} reason=omk_alias_absent; keeping the System call",
+                    method, caller.uid, caller.pid
+                );
+                route = RouteTarget::System;
+            } else {
+                block_system_request(tr);
+                precomputed_service_reply = Some(reply);
+            }
         } else if route == RouteTarget::Omk
             && expects_reply
             && method != ServiceMethod::GetSecurityLevel
         {
-            block_system_request(tr);
-            let reply = match build_omk_service_reply(&request, &caller) {
-                Ok(Some(reply)) => reply,
-                Ok(None) => synthetic_fallback_reply(),
+            match build_omk_service_reply(&request, &caller) {
+                Ok(Some(reply)) => {
+                    block_system_request(tr);
+                    precomputed_service_reply =
+                        Some(PrecomputedServiceReply::Serialized(Box::new(Some(reply))));
+                }
+                Ok(None) => {
+                    debug!(
+                        "event=route method={:?} uid={} pid={} reason=omk_alias_absent; keeping the System call",
+                        method, caller.uid, caller.pid
+                    );
+                    route = RouteTarget::System;
+                }
                 Err(error) => {
                     warn!("event=reply failed to precompute OMK service reply: {error:#}");
-                    synthetic_fallback_reply()
+                    block_system_request(tr);
+                    precomputed_service_reply = Some(PrecomputedServiceReply::Serialized(
+                        Box::new(Some(synthetic_fallback_reply())),
+                    ));
                 }
-            };
-            Some(PrecomputedServiceReply::Serialized(Box::new(Some(reply))))
-        } else {
-            None
-        };
+            }
+        }
         let request_rewritten = precomputed_service_reply.is_some();
 
         info!(

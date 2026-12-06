@@ -1,4 +1,4 @@
-# OhMyKeymint Agent Guide
+# CustomMyKeymint Agent Guide
 
 ## Project Boundaries
 
@@ -29,28 +29,20 @@
 
 ### OMK Routing
 
-- For every request routed by `scoop` with `FilterDecision::allowed == true`, OMK is the only
-  backend during normal reachable operation. Per-method intercept settings still determine whether
-  a request is routed by `scoop`.
-- Choose the backend from the current caller, filter decision, method, configuration, the
-  security-level carrier that produced the request, and one read-only ownership probe: a `GRANT`
-  descriptor is resolved through OMK's grant table (`IOhMyKsService::isOmkGrant`), so an
-  authorization OMK never accepted stays on System. Do not otherwise read or infer which backend
-  created a key, `KeyDescriptor`, `KEY_ID`, alias, wrapping key, or attestation key.
-- Per-method intercept settings are authoritative. When interception for a method is disabled, pass
-  the request to System unchanged even for a caller allowed by `scoop`
-- Do not support key or descriptor continuity between System and OMK. Pass old, externally
-  supplied, and System-created descriptors to the selected backend unchanged; an OMK business
-  error for a descriptor the ownership probe confirmed as OMK-owned is authoritative. A `GRANT`
-  descriptor OMK does not own is routed to System before dispatch; never turn an OMK
-  `KEY_NOT_FOUND` into a successful System reply.
-- Return OMK business errors as-is. Reachable transport, boundary, or injector failures that are
-  not OMK-unavailable must not fall back to a successful system reply; normalize them to the
-  existing AOSP-compatible error path, such as `SYSTEM_ERROR` where applicable.
-- Only confirmed OMK-unavailable failures may preserve the original system reply. These include a
-  missing service/backend, connection failure, and stale or dead RPC transport failures such as
-  `DeadObject`, `RpcError`, and `NotEnoughData`. Reuse the existing classifiers instead of
-  maintaining another status list.
+- Route using the current caller, filter, method, configuration, and security-level carrier. For a
+  caller allowed by `scoop`, an enabled intercept routes to OMK; a disabled intercept leaves
+  System unchanged.
+- `get_key_entry`, `update_subcomponent`, `delete_key`, `grant`, and `ungrant` addressed by
+  an `APP` or `SELINUX` alias keep the original System call when OMK returns the
+  service-specific `KEY_NOT_FOUND`. System applies its normal permission checks. Do not copy keys,
+  translate descriptors, or apply this rule to `KEY_ID`, `GRANT`, or other error codes.
+- Resolve a `GRANT` descriptor through OMK's grant table (`IOhMyKsService::isOmkGrant`). A
+  grant OMK never accepted stays on System; errors after the request reaches the owning backend
+  remain authoritative.
+- Return other OMK business errors as-is. Apart from the alias case, only confirmed
+  OMK-unavailable failures may preserve the original System reply. Normalize other transport,
+  boundary, and injector failures to the existing AOSP-compatible error path. Reuse the existing
+  classifiers.
 
 ### Persistent and Temporary Files
 

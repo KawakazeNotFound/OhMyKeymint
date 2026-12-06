@@ -9,6 +9,29 @@ use crate::android::system::keystore2::Domain::Domain;
 use crate::hook::rewrite::tests::*;
 
 #[test]
+fn only_key_not_found_for_an_alias_keeps_the_system_reply() {
+    let mut key =
+        KeyDescriptor { domain: Domain::APP, alias: Some("existing".into()), ..Default::default() };
+    let not_found =
+        anyhow::Error::new(Status::new_service_specific_error(ResponseCode::KEY_NOT_FOUND.0, None))
+            .context("while trying to load key info");
+    let status = error_status(&not_found).unwrap();
+    assert!(is_unowned_alias_status(&key, status));
+    key.domain = Domain::SELINUX;
+    assert!(is_unowned_alias_status(&key, status));
+    key.domain = Domain::KEY_ID;
+    assert!(!is_unowned_alias_status(&key, status));
+    key.domain = Domain::GRANT;
+    assert!(!is_unowned_alias_status(&key, status));
+
+    key.domain = Domain::APP;
+    let other = Status::new_service_specific_error(ResponseCode::SYSTEM_ERROR.0, None);
+    assert!(!is_unowned_alias_status(&key, &other));
+    key.alias = None;
+    assert!(!is_unowned_alias_status(&key, status));
+}
+
+#[test]
 fn generation_delay_precedes_key_publication_and_preserves_metadata() {
     use crate::android::hardware::security::keymint::KeyParameterValue::KeyParameterValue;
 

@@ -26,6 +26,8 @@ const props = defineProps<{
   keyboxSource: KeyboxSource
   keyboxLevel: KeyboxLevel
   keyboxRevocation: KeyboxRevocationStatus
+  /** Earliest certificate expiry across the installed Keybox, in epoch ms. */
+  keyboxExpiry: number | null
   diagnostics: DiagnosticsState | null
   diagnosticsStatus: 'loading' | 'ready' | 'error'
   teeStatus: TeeStatus
@@ -65,6 +67,18 @@ const keyboxLevelLabel = computed(() => {
   if (props.keyboxLevel === 'tee') return tr('home_keybox_tee', 'TEE')
   if (props.keyboxLevel === 'strongbox') return tr('home_keybox_strongbox', 'StrongBox')
   return tr('home_keybox_level_unknown', 'Unknown')
+})
+
+const keyboxExpiryState = computed(() => {
+  const at = props.keyboxExpiry
+  if (at === null || props.keyboxStatus === 'invalid' || props.keyboxStatus === 'error') return null
+  const days = Math.floor((at - Date.now()) / 86400000)
+  const date = new Date(at).toLocaleDateString(i18n.lang)
+  if (days < 0) {
+    return { tone: 'error', value: date + ' \u00b7 ' + tr('home_keybox_expired', 'Expired') }
+  }
+  const left = tr('home_keybox_expiry_days', '%s day(s) left').replace('%s', String(days))
+  return { tone: days <= 14 ? 'error' : 'muted', value: date + ' \u00b7 ' + left }
 })
 
 const revocationState = computed(() => {
@@ -173,6 +187,14 @@ const identityRows = computed(() => [
     value: revocationState.value.label,
     tone: revocationState.value.tone,
   },
+  ...(keyboxExpiryState.value
+    ? [{
+        id: 'expiry',
+        label: tr('home_keybox_expiry', 'Certificate valid until'),
+        value: keyboxExpiryState.value.value,
+        tone: keyboxExpiryState.value.tone,
+      }]
+    : []),
   {
     id: 'tee',
     label: tr('home_tee_status', 'TEE status'),
@@ -193,7 +215,7 @@ const identityRows = computed(() => [
 
 <template>
   <section class="app-page home-page" aria-labelledby="home-title">
-    <MiuixTopAppBar title="Oh My Keymint">
+    <MiuixTopAppBar title="CustomMyKeymint">
       <template #actions>
         <MiuixIconButton
           :disabled="diagnosticsStatus === 'loading'"
@@ -210,7 +232,7 @@ const identityRows = computed(() => [
         </MiuixIconButton>
       </template>
     </MiuixTopAppBar>
-    <h1 id="home-title" class="page-large-title">Oh My Keymint</h1>
+    <h1 id="home-title" class="page-large-title">CustomMyKeymint</h1>
 
     <MiuixCard class="status-hero" :data-tone="heroState.tone" press-feedback="none">
       <div class="status-hero__text" role="status" aria-live="polite">

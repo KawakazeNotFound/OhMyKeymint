@@ -1,6 +1,6 @@
 # Configuration Guide
 
-OhMyKeymint (OMK) uses two core configuration files:
+CustomMyKeymint (OMK) uses two core configuration files:
 
 - `/data/misc/keystore/omk/config.toml` controls the KeyMint service, the
   identity it reports, and the secrets used for OMK-created keys.
@@ -141,9 +141,9 @@ validation and upgrade rules for existing keys.
 The module includes a WebUI for selecting packages in `scoop`, installing a
 local keybox, managing global Android security patch levels, applying a Pixel
 PIF fingerprint through OMK's own Zygisk payload, and issuing a local RKP
-Keybox. Open it from the Oh My Keymint module page in
+Keybox. Open it from the CustomMyKeymint module page in
 KernelSU. With Magisk, open an installed KSUWebUIStandalone or WebUI X host and
-select Oh My Keymint; the module does not install either host.
+select CustomMyKeymint; the module does not install either host.
 
 The WebUI has Home, Tools, and Settings pages. Each page opens with a MIUIX
 large title that fades into the top app bar's small title over the first 48 px
@@ -285,6 +285,10 @@ security level. The spoofed-device value is the Pixel model in OMK's active PIF
 profile; it describes the configured target and is not a separate live check of
 a Google Play services process.
 
+The Home page shows the earliest expiry date across the installed Keybox's
+certificate chains and highlights certificates expiring within 14 days or
+already expired.
+
 The Keybox card checks every certificate serial number from both presented
 algorithm chains against Google's attestation status list at
 `https://android.googleapis.com/attestation/status`. A validated local cache
@@ -358,7 +362,7 @@ configuration update succeed; a failed restore retains it for another attempt.
 The two properties are global Android runtime state for the current boot, so
 every process that reads them can observe the synchronized or restored values.
 
-When Oh My Keymint is uninstalled from KernelSU, the bundled uninstaller removes
+When CustomMyKeymint is uninstalled from KernelSU, the bundled uninstaller removes
 exactly `/data/adb/omk` and `/data/misc/keystore/omk`. This includes the active
 configuration, keybox, logs, and OMK-created key data and cannot be undone. A
 module disable does not remove these directories; reboot after an uninstall.
@@ -1037,7 +1041,7 @@ empty value is valid. Its absence does not invalidate an available IMEI.
 | Fields | Required action |
 | --- | --- |
 | `[main].log_level` | Restart keymint. |
-| `[main].mask_strongbox_feature` | Restart keymint from the WebUI toggle for the OMK StrongBox level, and soft reboot the userspace before the hidden feature disappears from the system feature list. |
+| `[main].mask_strongbox_feature` | Restart keymint from the WebUI toggle for the OMK StrongBox level, and reboot the device before the hidden feature disappears from the system feature list. |
 | `[main].force_skip_system_biometric_hat_verification` | Applies to new checks after a valid save. |
 | `[main].ta_operation_delay_ms`, `ta_generation_delay_ms`, `ta_control_delay_ms` | Apply to new TA calls after a valid save; invalid ranges retain the previous configuration. |
 | All `[crypto]` fields | Restart keymint; changing values can make keys unusable. |
@@ -1054,7 +1058,7 @@ The Tools page can hide `android.hardware.strongbox_keystore` from the feature m
 published by Android. This requires Zygisk Next to be installed and enabled. The
 OMK Zygisk payload removes the entry from `SystemConfig.getAvailableFeatures`,
 the map `system_server` builds while it boots, so the system feature list only
-changes after the userspace restarts; the WebUI offers a soft reboot for that.
+changes after the device reboots; the WebUI offers to reboot the device for that.
 
 OMK also withholds its StrongBox security level while the setting is enabled.
 Saving the toggle restarts keymint through the module daemon, so the OMK side
@@ -1064,7 +1068,7 @@ and already-running apps must be restarted.
 The vendor StrongBox HAL remains active. Apps outside OMK's scoop can still reach
 the system Keystore service if they request StrongBox directly. OMK-managed
 StrongBox keys cannot be used while the mask is enabled. Disable the setting and
-soft reboot the userspace to restore the hidden system feature.
+reboot the device to restore the hidden system feature.
 
 ## `injector.toml`
 
@@ -1207,8 +1211,9 @@ intervals and on relevant package-list changes, so detection is not immediate.
 Android can assign several packages the same identity. In that case, listing
 any one of those packages allows the shared identity, unless a filter rule
 rejects one of the packages in the group. Adding or removing a package does not
-move or convert keys between System and OMK; an app may lose access to keys it
-created through the other route.
+move or convert keys between System and OMK. A System alias can still be used
+under the alias rule below; OMK keys are unavailable when the caller leaves
+`scoop`.
 
 A caller must pass the filter and enable the relevant intercept route to use OMK,
 including when using a key shared by another app. A `KEY_ID` descriptor does not
@@ -1409,9 +1414,16 @@ This attribution has no key-descriptor or backend-origin dependency and does
 not override deny lists or per-method interception settings.
 
 An operation selected for OMK returns its OMK business result or an
-AOSP-compatible error. A confirmed missing, disconnected, or dead OMK backend
-may preserve an available original System reply. Other transport, parcel, or
-injector failures do not fall back to a successful System result. There are no
+AOSP-compatible error. The five alias-addressed methods `get_key_entry`,
+`update_subcomponent`, `delete_key`, `grant`, and `ungrant` leave the
+original System request and reply unchanged if the descriptor names an
+`APP` or `SELINUX` alias and OMK returns `KEY_NOT_FOUND`. System still
+checks caller permissions. This does not extend to `KEY_ID`, `GRANT`, key
+generation, or key listing.
+
+A confirmed missing, disconnected, or dead OMK backend may preserve an
+available original System reply. Other transport, parcel, or injector
+failures do not fall back to a successful System result. There are no
 request retries; a later independent request may establish a new connection.
 
 Keep all switches `true` for normal use. Mixing System and OMK operations for
@@ -1452,16 +1464,16 @@ Controls listing key aliases in a requested namespace.
 
 #### `delete_key`
 
-Controls deletion of a named key. The selected backend is authoritative; OMK
-does not delete a matching System key as a substitute.
+Controls deletion of a named key. If both backends have the alias, OMK handles
+the request and the System key is unchanged.
 
 #### `grant`
 
-Controls granting another app access to a key. Ownership is the whole permission when an app
-grants an `APP`-domain key back to its own uid, so OMK records that grant without requiring the
-SELinux `keystore2_key:grant` permission, which some vendor policies drop for app domains. Every
-other grant keeps the Android permission model, and the `GRANT` permission itself is never
-grantable.
+Controls granting access to a key. For an app granting its own `APP`-domain
+key to its own UID, OMK skips only the SELinux `keystore2_key:grant` check,
+which some vendor app policies lack. The requested access permissions still
+have to pass their individual checks, and the `GRANT` permission itself is
+never grantable.
 
 #### `ungrant`
 
@@ -1501,7 +1513,10 @@ The embedded WebUI can change `scoop`, install a locally selected keybox,
 synchronize the four `[trust]` patch-level fields from the official Android
 Security Bulletin, restore those fields to `"auto"`, manage the validated PIF
 profile
-fingerprint path. Security-patch sync and restore also manage
+fingerprint path. Bulletin synchronization accepts the English, simplified
+Chinese and traditional Chinese column headings and falls back to the column
+that contains only ISO dates, so a translated heading does not break the
+download. Security-patch sync and restore also manage
 the two global runtime properties and the defaults snapshot described above.
 Persistent native save paths validate the complete candidate before writing and
 use atomic replacement. Successful saves enter the applicable watcher hot-reload
@@ -1607,7 +1622,14 @@ acceptance; ask_certs and forge_bio are independent switches.
 
 The native root supervisor injects only the exact ARM64
 com.tencent.soter.soterserver process and intercepts supported vendor HAL
-requests during the selected app's Binder call. This requires a working
+requests during the selected app's Binder call. While no host is instrumented
+the supervisor polls quickly instead of every five seconds, and it starts the
+host itself (with the background-start whitelist it needs) so a client that
+binds the host on demand cannot finish a first scan before the payload loads. A
+Binder thread that was already blocked when the payload loaded delivers its first
+inbound transaction without an inbound scope; lookup requests (hasAsk, hasAuth)
+carry the caller uid, so those are still answered from the local identity, while
+every other method keeps going to the original HAL until the thread has a scope. This requires a working
 Tencent service and a supported vendor AIDL/HIDL path. A saved switch or
 generated identity does not establish device support or payment acceptance.
 Private transport sockets retain the target SoterServer's SELinux MLS range
@@ -1616,12 +1638,22 @@ thread-local and restored after each operation; SELinux stays enforcing.
 
 All new SOTER data is root-owned under
 /data/misc/keystore/omk/data/soter/ with directory mode 0700 and file mode
-0600. /data/misc/keystore/omk/data/soter/identities.json stores public identity
+0600. The statistics writer never creates this directory, because a directory
+made with the default umask would fail the owner-only check. An existing
+directory that its owner left group- or world-accessible is tightened back to
+0700 the next time it is used; a directory owned by another UID is still
+refused. /data/misc/keystore/omk/data/soter/identities.json stores public identity
 metadata, app policy, forge_bio and ask_certs. Each
 opaque identity ID names a private JSON ledger. Adding an identity is explicit;
 opening the dialog creates no files. Certificate export reads the existing
 Keybox without copying its private key into the SOTER ledger. No remote relay
 or application-preference clearing is part of this feature.
+
+The Apps page shows each caller's SOTER call count on its own app row. The
+published snapshot keeps the per-UID table beside the totals and is cumulative
+across keymint restarts in `soter/stats.json` next to the identity ledgers.
+Requests that stay on the stock SOTER path, because their app has no assigned
+identity, are not counted.
 
 The package picker's menu offers bulk identity assignment. It snapshots all
 checked installed package/user entries, including system apps, independently
@@ -1649,6 +1681,26 @@ pass {"action":"ask_certs","enabled":true} or the corresponding false value
 through the same command. Encoded management commands are
 bounded to 120 KiB. Master state, forge_bio, ask_certs, identity creation and
 app saves are independent changes serialized with the private directory lock.
+
+## Resetting an app's key material
+
+Tools > app profile > **Reset key material** deletes the System-side entries the
+selected app owns, then the app's next start recreates them on whichever backend
+answers it. Use it when an app moved into `scoop` after it had already created an
+attestation or wrapping key: OMK answers only its own aliases, so that app
+otherwise reports `Key not found` on every start and never repairs itself.
+
+The command runs as the app's own UID (`--webui-purge-app-keys <uid>
+--confirm-purge`), so keystore2 applies the app's normal ownership checks; no
+privileged bypass exists. Deletion is irreversible and the old keys' wrapped data
+cannot be decrypted afterwards, so the confirmation names the app and the action
+is never part of a bulk operation. Data encrypted by the deleted keys, including
+logins bound to them, must be re-established by the app.
+
+The Home card reports the earliest certificate expiry across the installed
+Keybox, because a chain stops verifying at its first expired certificate. A
+Keybox with 14 days or less is shown as an error so a locally issued RKP chain
+does not fail silently.
 
 ## Local RKP Keybox issuance
 
@@ -1708,12 +1760,13 @@ removed after the request. Opening the list creates no state and returns only
 an opaque ID, Unix creation timestamp and certificate subjects, never XML,
 private keys, CSR contents or device identifiers.
 
-Issuance does not change the active Keybox. **Import** requires another
-confirmation, revalidates the stored chain, and uses the existing local
-Keybox installation path. Its replacement/hot-reload and existing-key
-semantics are the same as ordinary local import. Expired results can still be
-listed, but cannot be imported. Importing a local result does not change other services
-or ordinary OMK package-routing settings.
+Issuance does not change the active Keybox. **Delete** removes one staged
+result directory by ID after a confirmation and never touches the installed
+Keybox. **Import** requires another confirmation, revalidates the stored chain,
+and uses the existing local Keybox installation path. Its replacement,
+hot-reload, and existing-key semantics are the same as ordinary local import.
+Expired results can still be listed, but cannot be imported. Importing a local
+result does not change other services or ordinary OMK package-routing settings.
 
 Root-only helper commands:
 

@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for improving OhMyKeymint. Before submitting a change, read the
+Thank you for improving CustomMyKeymint. Before submitting a change, read the
 [FAQ](FAQ.md), search the existing
 [issues](https://github.com/qwq233/OhMyKeymint/issues), and follow the technical
 invariants in [AGENTS.md](../AGENTS.md). Discuss substantial features or behavior
@@ -45,28 +45,15 @@ State in the pull request what behavior remains unchanged.
 
 ### OMK routing
 
-- For every request routed by `scoop` with
-  `FilterDecision::allowed == true`, OMK is the only backend during normal
-  reachable operation. Per-method intercept settings still determine whether a
-  request is routed by `scoop`.
-- Choose the backend only from the current caller, filter decision, method, and
-  configuration. Do not inspect or infer which backend created a key,
-  `KeyDescriptor`, `KEY_ID`, `GRANT`, alias, wrapping key, or attestation key.
-- Per-method intercept settings are authoritative. When interception for a
-  method is disabled, pass the request to System unchanged even when `scoop`
-  allows the caller.
-- Do not provide key or descriptor continuity between System and OMK. Pass old,
-  externally supplied, and System-created descriptors to the selected backend
-  unchanged. An OMK business error for such a descriptor is authoritative.
-- Return OMK business errors unchanged. Reachable transport, boundary, or
-  injector failures that are not OMK-unavailable must not fall back to a
-  successful System reply. Normalize them through the existing AOSP-compatible
-  error path, such as `SYSTEM_ERROR` where applicable.
-- Only confirmed OMK-unavailable failures may preserve the original System
-  reply. These include a missing service or backend, a connection failure, and
-  stale or dead RPC transport failures such as `DeadObject`, `RpcError`, and
-  `NotEnoughData`. Reuse the existing classifiers instead of maintaining a
-  separate status list.
+- Apply the caller filter, per-method intercepts, and carrier rules in
+  [AGENTS.md](../AGENTS.md). An `APP` or `SELINUX` alias lookup, update,
+  delete, grant, or ungrant may keep the original System call only when OMK
+  returns the service-specific `KEY_NOT_FOUND`. System applies its normal
+  permission checks; no keys or descriptors are moved between backends.
+- Do not use the alias rule for `KEY_ID` or `GRANT` descriptors. Keep grant
+  ownership resolution and confirmed OMK-unavailable handling separate.
+  Return other OMK business errors as-is and normalize non-recoverable
+  boundary failures using the existing AOSP-compatible path.
 - Client-visible diagnostics name source files by the AOSP tree layout, such as
   `system/security/keystore2/src/security_level.rs`. Re-rooting happens once, at
   the binder boundary in `anyhow_error_to_cstring`. Error codes and log output
@@ -122,7 +109,7 @@ python scripts/setup_cargo_config.py --ndk-root <ANDROID_NDK_ROOT> --api-level 2
 python build.py --debug
 ```
 
-Release packages use the identity order `OhMyKeymint-<version>-<commit count>-<short commit hash>-release.zip` for the default arm64 build; the packaged `module.prop` shows the same identity in parentheses. A `-dirty` suffix is included when the source worktree has uncommitted changes.
+Release packages use the identity order `CustomMyKeymint-<version>-<commit count>-<short commit hash>-release.zip` for the default arm64 build; the packaged `module.prop` shows the same identity in parentheses. A `-dirty` suffix is included when the source worktree has uncommitted changes.
 
 Module archives use standard ZIP Deflate at compression level 9 and retain
 per-file SHA-256 verification. Native release binaries keep speed-oriented

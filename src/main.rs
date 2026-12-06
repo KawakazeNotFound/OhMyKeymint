@@ -39,6 +39,7 @@ pub mod macros;
 pub mod pif_spoof;
 pub mod plat;
 pub mod proto;
+pub mod purge_keys;
 pub mod rkp_repair;
 pub mod rkp_v1_bridge;
 pub mod security_patch;
@@ -601,6 +602,23 @@ fn handle_webui_diagnostics_command() -> Option<Result<String, String>> {
     }
 }
 
+fn handle_webui_soter_command() -> Option<Result<String, String>> {
+    let mut args = std::env::args();
+    let _program = args.next();
+    match args.next()?.as_str() {
+        "--webui-get-soter-stats" => {
+            if args.next().is_some() {
+                return Some(Err("--webui-get-soter-stats does not accept arguments".to_string()));
+            }
+            Some(
+                serde_json::to_string(&soter_ta::stats::load())
+                    .map_err(|error| format!("cannot encode SOTER statistics: {error}")),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn handle_webui_app_patch_command(
     mut args: impl Iterator<Item = String>,
 ) -> Option<Result<String, String>> {
@@ -874,6 +892,41 @@ fn handle_webui_maintenance_command(
     }
 }
 
+#[derive(Serialize)]
+struct WebUiPurgedKeys {
+    deleted: Vec<String>,
+}
+
+/// `--webui-purge-app-keys <uid> --confirm-purge`
+///
+/// Deletes the app's System-side keystore entries so the next start recreates
+/// them on whichever backend currently answers. Destructive by design: the
+/// confirmation flag is mandatory and the caller must name an application UID.
+fn handle_webui_purge_app_keys_command(
+    mut args: impl Iterator<Item = String>,
+) -> Option<Result<String, String>> {
+    if args.next().as_deref() != Some("--webui-purge-app-keys") {
+        return None;
+    }
+    let result = (|| -> Result<String, String> {
+        let uid = args
+            .next()
+            .ok_or_else(|| "resetting app key material requires an application UID".to_string())?
+            .parse::<u32>()
+            .map_err(|_| "invalid application UID".to_string())?;
+        if args.next().as_deref() != Some("--confirm-purge") {
+            return Err("resetting app key material requires --confirm-purge".to_string());
+        }
+        if args.next().is_some() {
+            return Err("resetting app key material accepts one UID".to_string());
+        }
+        let deleted = purge_keys::purge(uid).map_err(|error| format!("{error:#}"))?;
+        serde_json::to_string(&WebUiPurgedKeys { deleted })
+            .map_err(|error| format!("cannot encode the reset result: {error}"))
+    })();
+    Some(result)
+}
+
 fn handle_local_rkp_command(
     mut args: impl Iterator<Item = String>,
 ) -> Option<Result<String, String>> {
@@ -904,6 +957,15 @@ fn handle_local_rkp_command(
                 return Some(Err("RKP import requires --confirm-replace".into()));
             }
             local_rkp_artifacts::import(&id).map(|()| "rkp_imported".into())
+        }
+        "--webui-rkp-remove" => {
+            let Some(id) = args.next() else {
+                return Some(Err("RKP removal requires an artifact ID".into()));
+            };
+            if args.next().as_deref() != Some("--confirm-remove") || args.next().is_some() {
+                return Some(Err("RKP removal requires --confirm-remove".into()));
+            }
+            local_rkp_artifacts::remove(&id).map(|()| "rkp_removed".into())
         }
         "--rkp-native-worker" => {
             let Some(directory) = args.next() else {
@@ -954,8 +1016,10 @@ fn main() {
         return;
     }
     if let Some(result) = handle_webui_diagnostics_command()
+        .or_else(handle_webui_soter_command)
         .or_else(|| handle_webui_app_patch_command(std::env::args().skip(1)))
         .or_else(|| handle_local_rkp_command(std::env::args().skip(1)))
+        .or_else(|| handle_webui_purge_app_keys_command(std::env::args().skip(1)))
         .or_else(|| handle_webui_maintenance_command(std::env::args().skip(1)))
     {
         match result {
@@ -1055,7 +1119,7 @@ fn run() -> Result<()> {
     let level = config_file.main.log_level.trim().parse().unwrap_or(LevelFilter::Debug);
     log::set_max_level(level);
 
-    info!("starting OhMyKeymint");
+    info!("starting CustomMyKeymint");
 
     if let Err(error) = security_patch::prepare_startup(&config_file, &security_patch_lock) {
         warn!("failed to prepare synchronized security-patch properties; continuing startup: {error:#}");
@@ -1182,6 +1246,9 @@ mod tests {
             vec!["--webui-rkp-import"],
             vec!["--webui-rkp-import", "a"],
             vec!["--webui-rkp-import", "a", "--confirm-replace", "extra"],
+            vec!["--webui-rkp-remove"],
+            vec!["--webui-rkp-remove", "a"],
+            vec!["--webui-rkp-remove", "a", "--confirm-remove", "extra"],
             vec!["--rkp-native-worker"],
             vec!["--rkp-native-worker", "/tmp", "extra"],
         ] {

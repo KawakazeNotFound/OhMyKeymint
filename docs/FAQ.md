@@ -1,6 +1,6 @@
 # Frequently Asked Questions
 
-This page is for people who use OhMyKeymint (OMK) without needing to
+This page is for people who use CustomMyKeymint (OMK) without needing to
 understand Android internals. It describes the current behavior. If a setting
 is not explained here, leave it at its default value. See the
 [Configuration Guide](CONFIGURATION.md) for complete annotated examples and a
@@ -8,7 +8,7 @@ separate explanation of every field.
 
 ## What OMK does
 
-### What is OhMyKeymint?
+### What is CustomMyKeymint?
 
 Android has a secure key service that apps use to create keys and check device
 information. OMK provides an alternative version of that service for the apps
@@ -103,7 +103,7 @@ Disable it in the root manager when you need to keep OMK's persistent data.
 Keys created through OMK are not converted into normal System keys, so some
 selected apps may ask you to sign in or register again after OMK is disabled.
 
-When **Oh My Keymint is uninstalled from KernelSU**, its uninstaller removes
+When **CustomMyKeymint is uninstalled from KernelSU**, its uninstaller removes
 exactly `/data/adb/omk` and `/data/misc/keystore/omk` before the module directory
 is deleted. This permanently removes OMK configuration, logs, keybox data, and
 OMK-created keys; affected apps may need to be registered or signed in again.
@@ -113,7 +113,7 @@ Reboot after the uninstall. Disabling the module does not run this cleanup.
 
 ### How do I open the WebUI?
 
-In KernelSU, open Oh My Keymint from the module list and select its WebUI.
+In KernelSU, open CustomMyKeymint from the module list and select its WebUI.
 
 In Magisk, open an installed KSUWebUIStandalone or WebUI X host and select Oh
 My Keymint. Install one of those WebUI hosts separately if neither is present.
@@ -361,7 +361,7 @@ property hook does not establish a passing Play Integrity verdict.
 A general Play Integrity checker application is not one of the target
 processes. Its own `Build.FINGERPRINT` display can therefore remain the device
 value even when the Google Play services process receives the selected profile
-or the optional store Build spoofing is active. Check the `OhMyKeymint-PIF` log entries for the target process
+or the optional store Build spoofing is active. Check the `CustomMyKeymint-PIF` log entries for the target process
 and hook status when diagnosing the integration; a payload or Zygisk Next change
 also requires a reboot before new app processes can load it.
 
@@ -500,8 +500,10 @@ as an automatic repair; those operations can destroy other required inputs.
 ### Why did an app lose a key after I added it to or removed it from `scoop`?
 
 Normal System keys and OMK keys are kept separately. Moving an app between the
-two services does not copy its existing keys. The app may then report a missing key,
-fail to decrypt data, or ask to register again.
+two services does not copy existing keys. A lookup by alias can still reach
+System if OMK has no such alias. If both backends have the alias, OMK answers
+with its own key; data encrypted with the System key still needs that original
+key. Apps that leave `scoop` lose access to keys created in OMK.
 
 Choose the app's routing before signing in or setting it up, then keep that
 choice stable. If it has already changed, use the app's own sign-out, reset, or
@@ -546,6 +548,19 @@ failed, or the active keybox was missing, invalid, expired, or revoked.
 Confirm the app's package, routing log, and keybox log from the same test. OMK
 cannot restore factory hardware provisioning if the device's real TEE is
 actually damaged.
+
+### Why does creating an attested key fail with `GET_ATTESTATION_APPLICATION_ID_FAILED`?
+
+That code means OMK could not build the attestation application ID for the
+calling app. The ID names the caller's packages, versions, and signing
+certificate digests, so an attested key cannot be issued without it.
+
+The injector resolves the ID inside keystore2 and passes it to KeyMint with the
+key creation request, so the lookup uses keystore2's privileges instead of
+KeyMint's. The error is retryable: an app that retries later succeeds once
+package information is available again. Persistent failures affect only key
+creation that requests an attestation challenge, and the injector log records
+the failing caller UID.
 
 ### Why does an app work outside `scoop` but fail inside it?
 
@@ -631,10 +646,10 @@ device's tokens, to retain that verification boundary for direct calls.
 
 ### Why do logs show `KEY_NOT_FOUND`, RSA errors, or repeated failures?
 
-A missing key is an expected error when an app asks for a key that was deleted
-or was created through the other service. Decryption errors can also mean that
-the app supplied data that does not match the key. An error line is not proof
-that OMK crashed.
+A missing key is expected when the answering backend has no matching key.
+The alias fallback does not move any key material. Decryption errors can also
+mean that the supplied data does not match the answering key. An error line is
+not proof that OMK crashed.
 
 Look for a real user-visible failure at the same time. Do not erase all OMK
 keys to silence the log. If a current build fails with a newly created key and
@@ -675,7 +690,7 @@ level requires a keymint restart. OMK rotates the logs; all four files together
 are limited to about 16 MB in normal operation.
 
 For a report, note the exact reproduction time and also collect
-`logcat -d -s OhMyKeymint` from the same attempt.
+`logcat -d -s CustomMyKeymint` from the same attempt.
 
 ### What should I include in a bug report?
 
